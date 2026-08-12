@@ -4,8 +4,8 @@ A small CLI for reading and editing the description of existing Meetup events,
 built for the PyCologne use case: the program of a meeting lives as Markdown in the
 [`pycologne-app`](https://github.com/Daniel-Steinberger/pycologne-app) repository and
 therefore on pycologne.de, but it never travels from there to Meetup. Without this tool
-the generic series text "Topic this event: Yours? Bring Topics and Questions." stays in
-place on Meetup.
+the generic series text "**Topic** this event: Yours? Bring Topics and Questions." stays
+in place on Meetup.
 
 ## Installation
 
@@ -22,43 +22,57 @@ uv tool install --editable .
 
 ## Setting up credentials
 
-The tool uses Meetup's **JWT bearer grant**. The authorization code flow would be the
-worse choice for a CLI: according to the
-[auth docs](https://www.meetup.com/graphql/authentication/) Meetup's refresh tokens are
-*single use only*, every use returns a new one and reusing one invalidates the session.
-The JWT grant needs no persistent state. A fresh, short-lived JWT is signed with the
-private RSA key whenever a token is needed and exchanged for an access token valid for
-one hour. The access token is then cached in `~/.cache/meetup-event-cli/`.
+Meetup's documented API needs an OAuth client, and **creating one requires a paid Meetup
+Pro subscription**. Being an organizer is not enough, and neither is membership in
+someone else's Pro network: PyCologne belongs to the PSF Meetup Pro Network, but the
+subscription and the network admin rights belong to the PSF. The API door is therefore
+shut for this project.
 
-One-time setup:
+The browser is not affected by that. Logged in as an organizer you may edit your own
+events, and the web frontend does it through a GraphQL endpoint that accepts a session
+cookie. This CLI takes the same route. The restriction is on the channel, not on the
+event: Meetup sells programmatic access as a product, it does not dispute your right to
+change the description.
 
-1. Create an **OAuth client** at <https://www.meetup.com/api/oauth/list/>. The redirect
-   URI is a required field but is not used by the JWT grant, so `http://localhost` will
-   do.
-2. Generate an **RSA signing key** for that client and download the private key.
-3. Store the private key safely:
-   ```bash
-   mkdir -p ~/.config/meetup-event-cli
-   mv ~/Downloads/<key>.pem ~/.config/meetup-event-cli/private.pem
-   chmod 600 ~/.config/meetup-event-cli/private.pem
-   ```
-4. Copy `.env.example` to `.env` and fill it in. Alternatively put it in
-   `~/.config/meetup-event-cli/.env`, which works regardless of the current directory.
+### Import a session cookie
 
-   | Variable | Meaning | JWT |
-   |---|---|---|
-   | `MEETUP_CLIENT_KEY` | client key of the OAuth client | claim `iss` |
-   | `MEETUP_SIGNING_KEY_ID` | id of the signing key | header `kid` |
-   | `MEETUP_MEMBER_ID` | your own Meetup member id | claim `sub` |
-   | `MEETUP_PRIVATE_KEY_PATH` | path to the private RSA key | (local only) |
+```bash
+# from a local browser, Chrome or Firefox
+uv run meetup-event import-cookie --from-browser
 
-   The member id must belong to the **owner of the OAuth client**, which is a hard
-   restriction of Meetup's JWT grant.
+# or from a DevTools "Copy as cURL" paste, if the keyring is locked
+wl-paste | uv run meetup-event import-cookie
+```
 
-5. Verify:
-   ```bash
-   uv run meetup-event check-auth
-   ```
+The cookie is stored in `~/.config/meetup-event-cli/cookie` with mode 0600. Only cookie
+names are ever printed, never values.
+
+Verify:
+
+```bash
+uv run meetup-event check-auth
+```
+
+### What actually authenticates, and for how long
+
+Of the couple of dozen cookies Meetup sets, exactly one authenticates:
+`__meetup_auth_access_token`, a **JWT that expires after one hour**. Everything else,
+including the year-long `MEETUP_SESSION`, identifies as anonymous on its own.
+
+The CLI handles the expiry: it reads the token's `exp` claim and, once the stored token
+is spent, silently refreshes from the browser and rewrites the file. Your browser keeps
+its own copy current for as long as you stay logged in, so this stays invisible until
+that login itself ends. When it does, run `import-cookie --from-browser` again.
+
+The cookie authorizes your **whole Meetup account**, not just one group. Treat it like a
+password. If it leaks, log out once in the browser: that invalidates it.
+
+### The OAuth path
+
+`auth.py` still implements Meetup's JWT bearer grant, and `MeetupClient.with_bearer_token()`
+still speaks to the documented endpoint. Nothing uses it, since no OAuth client exists,
+but it is the better route should PyCologne ever get a Pro subscription. Fill in
+`.env.example` and the CLI prefers it as soon as no cookie file is present.
 
 ## Usage
 
@@ -87,27 +101,37 @@ Every writing command shows a coloured diff and asks for confirmation before sen
 
 The PyCologne meetings are a Meetup **series**. All occurrences share one description
 text in which a single line carries the actual topic. `set-topic` swaps exactly that
-line by regex (first match, case-insensitive, only at the start of a line) and leaves
-everything else alone. If the line is missing, it is prepended.
+line and leaves everything else alone. If the line is missing, it is prepended.
+
+The line is Markdown and the keyword is bold, so the match tolerates emphasis and keeps
+whichever style the description already uses. Matching is case-insensitive and anchored
+to the start of a line, so "Topic this event" mid-sentence is not touched.
+
+Edits are sent with `applyToSeries: false`, which keeps the series template generic for
+all future meetings.
 
 ## Development
 
 ```bash
-uv run pytest
-uv run ruff format .
-uv run ruff check .
+make check        # lint, format, typecheck, test, audit
+make schemacheck  # compare the live GraphQL schema against our expectations
 ```
 
-Formatting and linting are also enforced by a pre-commit hook
-(`.githooks/pre-commit`), which runs `ruff format --check` and `ruff check` on staged
-Python files and rejects the commit on failure. Enable it once per clone:
+`make check` also runs in the pre-commit hook (`.githooks/pre-commit`), which rejects a
+commit on failure. Enable it once per clone:
 
 ```bash
 git config core.hooksPath .githooks
 ```
 
+`make schemacheck` is deliberately not part of `make check`: the hook must not depend on
+a third party being reachable. Since the browser flow replays an undocumented interface,
+`docs/browser-flow.md` records what was measured and when, and `tools/` holds the scripts
+that keep it honest.
+
 The topic replacement in `topic.py` is the only piece with real domain logic and is
-covered by tests accordingly. `api.py` and `auth.py` are thin wrappers around HTTP calls.
+covered by tests accordingly. `api.py`, `auth.py` and `session.py` are thin wrappers
+around HTTP and credential handling.
 
 ## Conventions
 
@@ -117,12 +141,15 @@ covered by tests accordingly. `api.py` and `auth.py` are thin wrappers around HT
 
 ## Known limitations
 
+- The browser flow depends on an interface Meetup does not document and may change at
+  any time. `make schemacheck` detects schema drift; authentication changes surface as a
+  failing `check-auth`.
+- Reading a browser's cookie store depends on its on-disk format and an unlocked system
+  keyring. The paste route works when that fails.
 - **Rate limit**: 500 points per 60 seconds. Irrelevant for individual use.
-- For an event series, `editEvent` only changes the **single** occurrence, not the series
-  template. That is exactly what we want here, so future meetings keep the generic text.
 - No creating or deleting events, no image upload. Deliberately out of scope. If you need
   that, [dirien/pulumi-events](https://github.com/dirien/pulumi-events) is an MCP server
-  with the full feature set.
+  with the full feature set, though it needs the same Pro subscription.
 
 ## License
 
