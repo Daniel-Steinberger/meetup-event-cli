@@ -9,8 +9,14 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 ACCESS_TOKEN_URL = "https://secure.meetup.com/oauth2/access"
-GRAPHQL_URL = "https://api.meetup.com/gql-ext"
 JWT_AUDIENCE = "api.meetup.com"
+
+# The documented endpoint, reachable with an OAuth bearer token.
+GRAPHQL_URL = "https://api.meetup.com/gql-ext"
+
+# What the web frontend itself posts to, reachable with a session cookie.
+# Verified against the live site, see docs/browser-flow.md.
+BROWSER_GRAPHQL_URL = "https://www.meetup.com/gql2"
 
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", "~/.cache")).expanduser() / "meetup-event-cli"
 TOKEN_CACHE_PATH = CACHE_DIR / "access-token.json"

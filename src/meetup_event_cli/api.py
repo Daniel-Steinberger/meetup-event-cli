@@ -7,7 +7,16 @@ from typing import Any
 
 import httpx
 
-from .config import GRAPHQL_URL
+from .config import BROWSER_GRAPHQL_URL, GRAPHQL_URL
+
+SELF_QUERY = """
+query Self {
+  self {
+    id
+    name
+  }
+}
+"""
 
 EVENT_QUERY = """
 query Event($eventId: ID!) {
@@ -71,18 +80,32 @@ class Event:
 
 
 class MeetupClient:
-    def __init__(self, access_token: str, *, timeout: float = 30.0) -> None:
-        self._token = access_token
+    """GraphQL client for one of the two ways into the same API.
+
+    Both authenticate a single header and otherwise send identical requests, so
+    the difference is confined to the constructors.
+    """
+
+    def __init__(self, url: str, auth_headers: dict[str, str], *, timeout: float = 30.0) -> None:
+        self._url = url
+        self._auth_headers = auth_headers
         self._timeout = timeout
+
+    @classmethod
+    def with_bearer_token(cls, access_token: str, **kwargs: Any) -> MeetupClient:
+        """The documented path. Needs an OAuth client, which needs Meetup Pro."""
+        return cls(GRAPHQL_URL, {"Authorization": f"Bearer {access_token}"}, **kwargs)
+
+    @classmethod
+    def with_session_cookie(cls, cookie: str, **kwargs: Any) -> MeetupClient:
+        """The browser path. Needs a session cookie from a logged-in browser."""
+        return cls(BROWSER_GRAPHQL_URL, {"Cookie": cookie}, **kwargs)
 
     def _execute(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         response = httpx.post(
-            GRAPHQL_URL,
+            self._url,
             json={"query": query, "variables": variables},
-            headers={
-                "Authorization": f"Bearer {self._token}",
-                "Content-Type": "application/json",
-            },
+            headers={**self._auth_headers, "Content-Type": "application/json"},
             timeout=self._timeout,
         )
 
@@ -108,6 +131,16 @@ class MeetupClient:
             raise ApiError(f"Response without data field: {payload}")
         return data
 
+    def whoami(self) -> dict[str, Any] | None:
+        """The logged-in member, or None when the credentials carry no session.
+
+        Reading an event proves nothing: public events are readable without any
+        credentials at all. This is the check that actually distinguishes an
+        authenticated caller from an anonymous one.
+        """
+        data = self._execute(SELF_QUERY, {})
+        return data.get("self")
+
     def get_event(self, event_id: str) -> Event:
         data = self._execute(EVENT_QUERY, {"eventId": event_id})
         event = data.get("event")
@@ -116,9 +149,18 @@ class MeetupClient:
         return Event.from_payload(event)
 
     def set_description(self, event_id: str, description: str) -> Event:
+        # applyToSeries is sent explicitly rather than relying on the default:
+        # editing one occurrence must never rewrite the series template, which
+        # is what keeps the generic text on all future meetings.
         data = self._execute(
             EDIT_EVENT_MUTATION,
-            {"input": {"eventId": event_id, "description": description}},
+            {
+                "input": {
+                    "eventId": event_id,
+                    "description": description,
+                    "applyToSeries": False,
+                }
+            },
         )
         result = data.get("editEvent") or {}
 
