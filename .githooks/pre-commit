@@ -1,38 +1,30 @@
 #!/usr/bin/env bash
-# Reject commits whose staged Python files are unformatted or fail linting.
+# Reject commits that do not pass 'make check' (lint, format, typecheck,
+# test, audit).
 #
 # Enable once per clone:
 #   git config core.hooksPath .githooks
+#
+# Note that this checks the working tree, not the staged content, so a
+# partially staged file is judged by what is on disk. The audit target needs
+# network access. To commit anyway, use 'git commit --no-verify'.
 
 set -euo pipefail
 
-mapfile -t staged < <(git diff --cached --name-only --diff-filter=ACMR -- '*.py')
-
-if [ ${#staged[@]} -eq 0 ]; then
+if ! command -v make >/dev/null 2>&1; then
+    echo "pre-commit: make not found, skipping checks" >&2
     exit 0
 fi
 
-if command -v uv >/dev/null 2>&1; then
-    ruff=(uv run --quiet ruff)
-elif command -v ruff >/dev/null 2>&1; then
-    ruff=(ruff)
-else
-    echo "pre-commit: neither uv nor ruff found, skipping checks" >&2
+if ! command -v uv >/dev/null 2>&1; then
+    echo "pre-commit: uv not found, skipping checks" >&2
     exit 0
 fi
 
-status=0
+cd "$(git rev-parse --show-toplevel)"
 
-if ! "${ruff[@]}" format --check "${staged[@]}"; then
+if ! make check; then
     echo >&2
-    echo "pre-commit: formatting issues. Run 'uv run ruff format .' and stage the result." >&2
-    status=1
+    echo "pre-commit: 'make check' failed. Fix the above, or commit with --no-verify." >&2
+    exit 1
 fi
-
-if ! "${ruff[@]}" check "${staged[@]}"; then
-    echo >&2
-    echo "pre-commit: lint errors. Run 'uv run ruff check --fix .' or fix them by hand." >&2
-    status=1
-fi
-
-exit $status
