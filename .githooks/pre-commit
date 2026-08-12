@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Reject commits whose staged Python files are unformatted or fail linting.
+#
+# Enable once per clone:
+#   git config core.hooksPath .githooks
+
+set -euo pipefail
+
+mapfile -t staged < <(git diff --cached --name-only --diff-filter=ACMR -- '*.py')
+
+if [ ${#staged[@]} -eq 0 ]; then
+    exit 0
+fi
+
+if command -v uv >/dev/null 2>&1; then
+    ruff=(uv run --quiet ruff)
+elif command -v ruff >/dev/null 2>&1; then
+    ruff=(ruff)
+else
+    echo "pre-commit: neither uv nor ruff found, skipping checks" >&2
+    exit 0
+fi
+
+status=0
+
+if ! "${ruff[@]}" format --check "${staged[@]}"; then
+    echo >&2
+    echo "pre-commit: formatting issues. Run 'uv run ruff format .' and stage the result." >&2
+    status=1
+fi
+
+if ! "${ruff[@]}" check "${staged[@]}"; then
+    echo >&2
+    echo "pre-commit: lint errors. Run 'uv run ruff check --fix .' or fix them by hand." >&2
+    status=1
+fi
+
+exit $status
