@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import difflib
+import re
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import click
@@ -11,12 +13,49 @@ import click
 from .api import ApiError, Event, MeetupClient
 from .auth import AuthError, get_access_token
 from .config import ConfigError, load_config
+from .session import (
+    AUTH_COOKIE,
+    BROWSERS,
+    COOKIE_PATH,
+    SessionError,
+    check_permissions,
+    cookie_from_browser,
+    cookie_names,
+    expires_at,
+    resolve_cookie,
+    write_cookie,
+)
 from .topic import get_topic, set_topic
 
 
 def _client(force_refresh: bool = False) -> MeetupClient:
+    """Prefer the session cookie, fall back to the OAuth path.
+
+    The cookie is the only route that currently works, since creating an OAuth
+    client requires a paid Meetup Pro subscription. The bearer path is kept
+    because it is the documented one and would be preferable if PyCologne ever
+    gets a client.
+    """
+    if COOKIE_PATH.exists() or _browser_available():
+        cookie, source = resolve_cookie()
+        warning = check_permissions()
+        if warning:
+            click.secho(f"Warning: {warning}", fg="yellow", err=True)
+        if not COOKIE_PATH.exists():
+            click.secho(f"Using cookies read from {source}.", fg="yellow", err=True)
+        return MeetupClient.with_session_cookie(cookie)
+
     config = load_config()
-    return MeetupClient(get_access_token(config, force_refresh=force_refresh))
+    return MeetupClient.with_bearer_token(get_access_token(config, force_refresh=force_refresh))
+
+
+def _browser_available() -> bool:
+    """Whether falling back to a browser is worth attempting at all."""
+    home = Path.home()
+    return any(
+        (home / candidate).exists()
+        for candidate in (".config/google-chrome", ".mozilla/firefox", "snap/firefox")
+    )
 
 
 def _show_diff(before: str, after: str) -> None:
@@ -143,9 +182,100 @@ def set_description_command(
     _apply(event_id, new_description.strip("\n"), dry_run=dry_run, yes=yes)
 
 
+@main.command("import-cookie")
+@click.option(
+    "--from-browser",
+    is_flag=True,
+    help="Read from a local browser instead of stdin. Needs an unlocked keyring.",
+)
+@click.option(
+    "--browser",
+    type=click.Choice(["auto", *BROWSERS]),
+    default="auto",
+    show_default=True,
+    help="Which browser to read. 'auto' picks the one with the freshest token.",
+)
+def import_cookie_command(from_browser: bool, browser: str) -> None:
+    """Store a session cookie, from Chrome or from a pasted 'Copy as cURL'.
+
+    Pasting is the more predictable route: it works regardless of how the
+    browser stores its cookies, and it does not touch the system keyring.
+    """
+    if from_browser:
+        cookie, source = cookie_from_browser(browser=browser)
+    else:
+        if sys.stdin.isatty():
+            click.echo("Paste the 'Copy as cURL' output, then press Ctrl-D:", err=True)
+        cookie = _extract_cookie(sys.stdin.read())
+        source = "stdin"
+
+    path = write_cookie(cookie)
+    names = cookie_names(cookie)
+    click.secho(f"Stored {len(names)} cookies from {source} in {path} (mode 0600)", fg="green")
+
+    expiry = expires_at(cookie)
+    if expiry is None:
+        click.secho(
+            f"Warning: no {AUTH_COOKIE} found. This cookie will probably not authenticate.",
+            fg="yellow",
+        )
+    else:
+        minutes = int((expiry - datetime.now(tz=UTC)).total_seconds() // 60)
+        click.echo(f"Token valid for another {minutes} minutes.")
+
+    click.echo("\nNext: meetup-event check-auth")
+
+
+def _extract_cookie(text: str) -> str:
+    """Pull the cookie header out of a cURL command, or accept a bare header."""
+    for pattern in (
+        re.compile(r"""-H\s+['"]cookie:\s*(?P<value>[^'"]+)['"]""", re.IGNORECASE),
+        re.compile(r"""-b\s+['"](?P<value>[^'"]+)['"]"""),
+    ):
+        match = pattern.search(text)
+        if match:
+            return match.group("value").strip()
+
+    candidate = " ".join(text.split()).strip()
+    if candidate and "=" in candidate:
+        return candidate
+    raise SessionError(
+        "No cookie found in the input. Expected a curl command containing "
+        "-H 'cookie: ...', or the bare cookie header itself."
+    )
+
+
 @main.command("check-auth")
 def check_auth_command() -> None:
-    """Verify the credentials by signing a JWT and fetching an access token."""
+    """Verify the credentials against the API, without changing anything."""
+    if COOKIE_PATH.exists() or _browser_available():
+        cookie, source = resolve_cookie()
+        click.echo(f"Cookie source: {source}")
+        warning = check_permissions()
+        if warning:
+            click.secho(f"Warning: {warning}", fg="yellow", err=True)
+
+        click.echo(
+            f"Cookies sent: {len(cookie_names(cookie))}, of which {AUTH_COOKIE} authenticates"
+        )
+
+        expiry = expires_at(cookie)
+        if expiry is not None:
+            remaining = expiry - datetime.now(tz=UTC)
+            minutes = int(remaining.total_seconds() // 60)
+            colour = "green" if minutes > 10 else "yellow"
+            click.secho(f"Token valid for another {minutes} minutes.", fg=colour)
+
+        member = MeetupClient.with_session_cookie(cookie).whoami()
+        if member is None:
+            raise SessionError(
+                "The cookie carries no session. It has probably expired: log in "
+                "again and copy a fresh one."
+            )
+        click.secho("Authentication succeeded.", fg="green")
+        click.echo(f"Logged in as: {member.get('name')} (id {member.get('id')})")
+        return
+
     config = load_config()
     token = get_access_token(config, force_refresh=True)
     click.secho("Authentication succeeded.", fg="green")
@@ -158,7 +288,7 @@ def run() -> None:
     """Entry point: turn our exceptions into clean CLI error messages."""
     try:
         main(standalone_mode=False)
-    except (ConfigError, AuthError, ApiError) as exc:
+    except (ConfigError, AuthError, ApiError, SessionError) as exc:
         click.secho(f"Error: {exc}", fg="red", err=True)
         raise SystemExit(1) from exc
     except click.ClickException as exc:
