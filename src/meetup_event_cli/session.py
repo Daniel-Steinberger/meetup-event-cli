@@ -105,13 +105,89 @@ def cookie_from_browser(domain: str = COOKIE_DOMAIN, browser: str = "auto") -> t
 
     if not candidates:
         tried = ", ".join(names)
-        raise SessionError(
+        message = (
             f"No cookies for {domain} found in: {tried}.\n\n"
             "Log in to meetup.com in one of them, and make sure the system "
             f"keyring is unlocked. Otherwise use the file:\n\n{SETUP_HINT}"
         )
+        relinkable = find_relinkable_firefox_profile()
+        if "firefox" in names and relinkable is not None:
+            message += f"\n\n{firefox_relink_hint(relinkable)}"
+        raise SessionError(message)
 
     return _pick_freshest(candidates)
+
+
+# The two locations browser_cookie3 hardcodes and actually knows how to read,
+# relative to the home directory.
+STANDARD_FIREFOX_PATHS = (
+    "snap/firefox/common/.mozilla/firefox",
+    ".mozilla/firefox",
+)
+
+# Non-standard locations seen in the wild, where a profile exists but
+# browser_cookie3 has no way to find it on its own.
+ALTERNATE_FIREFOX_PATHS = (
+    # An XDG-relocated build, observed 2026-08-15: a Firefox install that
+    # keeps its profile here instead of ~/.mozilla/firefox, for reasons
+    # unrelated to this project.
+    ".config/mozilla/firefox",
+    ".var/app/org.mozilla.firefox/.mozilla/firefox",  # flatpak
+)
+
+DEFAULT_FIREFOX_LINK = Path.home() / ".mozilla/firefox"
+
+
+def find_relinkable_firefox_profile(*, home: Path | None = None) -> Path | None:
+    """An alternate Firefox profile root that a symlink could expose.
+
+    Only returns something when none of the standard paths already work --
+    there is nothing to fix otherwise -- and when a real profile (a
+    `profiles.ini`) is actually found at one of the known alternate
+    locations. `_read_browser` swallows the underlying error to keep trying
+    other browsers, which is correct for that purpose but would otherwise
+    hide a one-time, fixable setup problem from the user completely.
+    """
+    home = home or Path.home()
+    if any((home / relative).is_dir() for relative in STANDARD_FIREFOX_PATHS):
+        return None
+    for relative in ALTERNATE_FIREFOX_PATHS:
+        candidate = home / relative
+        if (candidate / "profiles.ini").is_file():
+            return candidate
+    return None
+
+
+def firefox_relink_hint(target: Path, *, link_path: Path | None = None) -> str:
+    """Explain the fix for a relinkable profile, in prose."""
+    link = link_path or DEFAULT_FIREFOX_LINK
+    return (
+        f"Found a Firefox profile at {target}, but the usual path {link} does not "
+        "exist, so the browser-cookie library cannot find it on its own. Fix it "
+        f"with:\n\n  ln -s {target} {link}\n\n"
+        "Or let this tool create that symlink for you: "
+        "meetup-event fix-firefox-profile"
+    )
+
+
+def relink_firefox_profile(target: Path, *, link_path: Path | None = None) -> Path:
+    """Point the standard Firefox path at the real profile directory.
+
+    Idempotent: does nothing if the link already points at `target`. Refuses
+    to touch `link_path` if something else is already there, rather than
+    silently replacing a real directory or a symlink to somewhere else.
+    """
+    link = link_path or DEFAULT_FIREFOX_LINK
+    if link.is_symlink() and link.resolve() == target.resolve():
+        return link
+    if link.exists() or link.is_symlink():
+        raise SessionError(
+            f"{link} already exists and is not a symlink to {target}. "
+            "Not touching it; remove or fix it by hand."
+        )
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    return link
 
 
 def load_cookie(path: Path | None = None) -> str:
@@ -180,13 +256,28 @@ def expires_at(cookie: str) -> datetime | None:
     return None
 
 
+def has_auth_cookie(cookie: str) -> bool:
+    """Whether the header contains the one cookie that actually authenticates."""
+    for part in cookie.split(";"):
+        name, _, value = part.strip().partition("=")
+        if name == AUTH_COOKIE and value:
+            return True
+    return False
+
+
 def is_usable(cookie: str) -> bool:
-    """Whether the cookie still authenticates, as far as we can tell locally."""
-    expiry = expires_at(cookie)
-    if expiry is None:
-        # No readable token: let the API be the judge rather than guessing.
-        return True
-    return datetime.now(tz=UTC) + EXPIRY_MARGIN < expiry
+    """Whether the cookie is worth sending, as far as we can tell locally.
+
+    Only checks whether the auth cookie is present, not its embedded `exp`
+    claim: confirmed 2026-08-15 that a browser-session request (including
+    `editEvent`) succeeds days after that claim's expiry, so it is not
+    authoritative for this endpoint and must not be used to prefer one
+    browser's cookie jar over another's. A jar without the auth cookie at
+    all, e.g. a browser nobody is logged in with, can never authenticate and
+    must never outrank one that has it, however stale that one's claim looks.
+    The API remains the real judge of validity either way.
+    """
+    return has_auth_cookie(cookie)
 
 
 def resolve_cookie(path: Path | None = None, *, allow_browser: bool = True) -> tuple[str, str]:
@@ -209,11 +300,15 @@ def resolve_cookie(path: Path | None = None, *, allow_browser: bool = True) -> t
             )
         fresh, browser = cookie_from_browser()
         if not is_usable(fresh):
-            raise SessionError(
+            message = (
                 f"The token in {browser} has expired too. Open meetup.com there, "
                 "make sure you are logged in, then run: "
                 "meetup-event import-cookie --from-browser"
             )
+            relinkable = find_relinkable_firefox_profile()
+            if relinkable is not None:
+                message += f"\n\n{firefox_relink_hint(relinkable)}"
+            raise SessionError(message)
         write_cookie(fresh, cookie_path)
         return fresh, f"{browser}, refreshed {cookie_path}"
 

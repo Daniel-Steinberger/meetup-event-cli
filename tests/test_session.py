@@ -13,8 +13,10 @@ from meetup_event_cli.session import (
     check_permissions,
     cookie_names,
     expires_at,
+    find_relinkable_firefox_profile,
     is_usable,
     load_cookie,
+    relink_firefox_profile,
     resolve_cookie,
     write_cookie,
 )
@@ -63,12 +65,16 @@ def test_warns_only_about_group_or_world_readable_files(tmp_path):
 
 
 def test_file_is_preferred_over_the_browser(tmp_path):
+    # Needs a cookie that is_usable() actually accepts, i.e. one carrying the
+    # auth cookie: a file without it would (correctly) fall through to the
+    # browser, which is a different code path than the one under test here.
+    usable_cookie = _cookie_expiring_in(30)
     path = tmp_path / "cookie"
-    path.write_text(COOKIE, encoding="utf-8")
+    path.write_text(usable_cookie, encoding="utf-8")
 
     cookie, source = resolve_cookie(path)
 
-    assert cookie == COOKIE
+    assert cookie == usable_cookie
     assert str(path) in source
     # The browser is not consulted at all when a file exists, so a locked
     # keyring or a closed browser cannot break the normal path.
@@ -124,15 +130,21 @@ def test_reads_the_expiry_without_verifying_the_signature():
 
 def test_a_cookie_without_the_auth_token_has_no_expiry():
     assert expires_at(COOKIE) is None
-    # Unknown rather than expired: let the API decide instead of guessing.
-    assert is_usable(COOKIE)
+    # No token at all can never authenticate, however permissive we are
+    # elsewhere about a present token's claimed expiry: a jar with nothing
+    # must never be preferred over a jar that at least has the cookie.
+    assert not is_usable(COOKIE)
 
 
-def test_usability_respects_the_safety_margin():
+def test_usability_only_checks_for_the_auth_cookie_itself():
+    # The embedded `exp` claim is not authoritative for the browser-session
+    # endpoint: confirmed 2026-08-15, a request (including editEvent) still
+    # succeeded days after the claim's expiry. So presence is all we check
+    # locally, however implausible the claim looks; the API remains the real
+    # judge of validity.
     assert is_usable(_cookie_expiring_in(30))
-    assert not is_usable(_cookie_expiring_in(-5))
-    # Inside the margin the token still lives, but not long enough to rely on.
-    assert not is_usable(_cookie_expiring_in(1))
+    assert is_usable(_cookie_expiring_in(-5))
+    assert is_usable(_cookie_expiring_in(-10_000))
 
 
 def test_picks_the_browser_with_the_longest_lived_token():
@@ -156,8 +168,79 @@ def test_falls_back_to_an_expired_token_when_nothing_is_usable():
     assert name == "chrome"
 
 
+def test_a_jar_with_no_auth_cookie_never_outranks_one_that_has_it():
+    # The actual bug, observed 2026-08-15: a browser nobody is logged in with
+    # has no auth cookie at all, so `expires_at` reads as "unknown" rather
+    # than "expired" for it. That must never look better than a browser that
+    # does have the cookie, no matter how stale that one's claim looks.
+    candidates = {
+        "chrome": COOKIE,  # logged out; no auth cookie present at all
+        "firefox": _cookie_expiring_in(-10_000),  # logged in; claim is stale
+    }
+
+    _, name = _pick_freshest(candidates)
+
+    assert name == "firefox"
+
+
 def test_cookie_names_never_expose_values():
     names = cookie_names(COOKIE)
 
     assert names == ["MEETUP_SESSION", "memberId", "MEETUP_LANGUAGE"]
     assert not any("abc" in name for name in names)
+
+
+def _write_profiles_ini(directory):
+    directory.mkdir(parents=True)
+    (directory / "profiles.ini").write_text("[General]\n", encoding="utf-8")
+
+
+def test_finds_nothing_to_relink_when_the_standard_path_already_works(tmp_path):
+    (tmp_path / ".mozilla" / "firefox").mkdir(parents=True)
+
+    assert find_relinkable_firefox_profile(home=tmp_path) is None
+
+
+def test_finds_nothing_to_relink_without_any_alternate_profile(tmp_path):
+    assert find_relinkable_firefox_profile(home=tmp_path) is None
+
+
+def test_finds_an_xdg_relocated_profile(tmp_path):
+    _write_profiles_ini(tmp_path / ".config" / "mozilla" / "firefox")
+
+    found = find_relinkable_firefox_profile(home=tmp_path)
+
+    assert found == tmp_path / ".config" / "mozilla" / "firefox"
+
+
+def test_relink_creates_the_symlink(tmp_path):
+    target = tmp_path / "profile"
+    target.mkdir()
+    link = tmp_path / "link"
+
+    result = relink_firefox_profile(target, link_path=link)
+
+    assert result == link
+    assert link.is_symlink()
+    assert link.resolve() == target.resolve()
+
+
+def test_relink_is_idempotent(tmp_path):
+    target = tmp_path / "profile"
+    target.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(target)
+
+    result = relink_firefox_profile(target, link_path=link)
+
+    assert result == link
+
+
+def test_relink_refuses_to_replace_something_else(tmp_path):
+    target = tmp_path / "profile"
+    target.mkdir()
+    link = tmp_path / "link"
+    link.mkdir()  # a real directory, not a symlink to target
+
+    with pytest.raises(SessionError, match="Not touching it"):
+        relink_firefox_profile(target, link_path=link)

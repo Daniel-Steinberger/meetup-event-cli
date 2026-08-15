@@ -10,18 +10,21 @@ from pathlib import Path
 
 import click
 
-from .api import ApiError, Event, MeetupClient
+from .api import ApiError, Event, MeetupClient, Venue
 from .auth import AuthError, get_access_token
 from .config import ConfigError, load_config
 from .session import (
     AUTH_COOKIE,
     BROWSERS,
     COOKIE_PATH,
+    DEFAULT_FIREFOX_LINK,
     SessionError,
     check_permissions,
     cookie_from_browser,
     cookie_names,
     expires_at,
+    find_relinkable_firefox_profile,
+    relink_firefox_profile,
     resolve_cookie,
     write_cookie,
 )
@@ -102,6 +105,37 @@ def _apply(event_id: str, new_description: str, *, dry_run: bool, yes: bool) -> 
     click.secho(f"Description updated: {updated.event_url}", fg="green")
 
 
+def _apply_venue(event_id: str, venue: Venue, *, dry_run: bool, yes: bool) -> None:
+    """Shared path for set-venue: load, show the change, confirm, send.
+
+    Separate from `_apply`: that one diffs description text, this one has
+    nothing to diff, just an old and a new venue to name.
+    """
+    client = _client()
+    event = client.get_event(event_id)
+
+    if event.venue is not None and event.venue.id == venue.id:
+        click.echo(f"Venue is already {venue}, nothing to do.")
+        return
+
+    click.echo(f"Event: {event.title} ({event.event_url})\n")
+    current = str(event.venue) if event.venue is not None else "(no venue set)"
+    click.secho(f"- {current}", fg="red")
+    click.secho(f"+ {venue}", fg="green")
+    click.echo()
+
+    if dry_run:
+        click.secho("Dry run, nothing was changed.", fg="yellow")
+        return
+
+    if not yes and not click.confirm("Send this change to Meetup?", default=False):
+        click.echo("Aborted.")
+        raise SystemExit(1)
+
+    updated = client.set_venue(event_id, venue.id)
+    click.secho(f"Venue updated: {updated.event_url}", fg="green")
+
+
 def _print_event(event: Event) -> None:
     click.secho(event.title, bold=True)
     click.echo(f"ID:     {event.id}")
@@ -112,6 +146,8 @@ def _print_event(event: Event) -> None:
     if event.status:
         click.echo(f"Status: {event.status}")
     click.echo(f"URL:    {event.event_url}")
+    click.echo(f"Venue:  {event.venue if event.venue else '(none set)'}")
+    click.echo(f"Find us: {event.how_to_find_us or '(none set)'}")
 
     topic = get_topic(event.description)
     click.echo(f"Topic:  {topic if topic else '(no topic line present)'}")
@@ -182,6 +218,82 @@ def set_description_command(
     _apply(event_id, new_description.strip("\n"), dry_run=dry_run, yes=yes)
 
 
+# The only group this tool is used for; see README.
+DEFAULT_GROUP_URLNAME = "pycologne"
+
+
+@main.command("list-venues")
+@click.argument("group_urlname", default=DEFAULT_GROUP_URLNAME)
+def list_venues_command(group_urlname: str) -> None:
+    """List the group's saved venues, with the IDs set-venue needs."""
+    venues = _client().list_venues(group_urlname)
+    if not venues:
+        click.echo(f"No saved venues for {group_urlname}.")
+        return
+    for venue in venues:
+        click.echo(f"{venue.id}\t{venue}")
+
+
+@main.command("set-venue")
+@click.argument("event_id")
+@click.argument("venue_id")
+@click.option("--dry-run", is_flag=True, help="Only show the change, send nothing.")
+@click.option("--yes", "-y", is_flag=True, help="Send without asking for confirmation.")
+def set_venue_command(event_id: str, venue_id: str, dry_run: bool, yes: bool) -> None:
+    """Move a single occurrence to one of the group's already-saved venues.
+
+    This is the PyCologne exception case: an occasional meeting elsewhere,
+    e.g. Cologne Game Lab instead of the usual DVS AG, without moving the
+    whole series. Find VENUE_ID with: meetup-event list-venues
+    """
+    client = _client()
+    event = client.get_event(event_id)
+    venues = {v.id: v for v in client.list_venues(event.group_urlname or DEFAULT_GROUP_URLNAME)}
+    venue = venues.get(venue_id)
+    if venue is None:
+        known = ", ".join(sorted(venues)) or "(none)"
+        raise click.UsageError(f"No saved venue with id {venue_id}. Known ids: {known}")
+    _apply_venue(event_id, venue, dry_run=dry_run, yes=yes)
+
+
+@main.command("set-how-to-find-us")
+@click.argument("event_id")
+@click.argument("text")
+@click.option("--dry-run", is_flag=True, help="Only show the change, send nothing.")
+@click.option("--yes", "-y", is_flag=True, help="Send without asking for confirmation.")
+def set_how_to_find_us_command(event_id: str, text: str, dry_run: bool, yes: bool) -> None:
+    """Set the venue-finding note, e.g. doorbell instructions.
+
+    This is per event, not per venue, so it does not follow along on its own
+    when set-venue moves an occurrence elsewhere: the usual DVS AG doorbell
+    note ("Find the digital doorbell...") stays put unless explicitly
+    changed, which is wrong at any other venue. Pass "" to clear it.
+    """
+    client = _client()
+    event = client.get_event(event_id)
+    current = event.how_to_find_us or ""
+
+    if current == text:
+        click.echo("Already set to that text, nothing to do.")
+        return
+
+    click.echo(f"Event: {event.title} ({event.event_url})\n")
+    click.secho(f"- {current or '(none set)'}", fg="red")
+    click.secho(f"+ {text or '(none set)'}", fg="green")
+    click.echo()
+
+    if dry_run:
+        click.secho("Dry run, nothing was changed.", fg="yellow")
+        return
+
+    if not yes and not click.confirm("Send this change to Meetup?", default=False):
+        click.echo("Aborted.")
+        raise SystemExit(1)
+
+    updated = client.set_how_to_find_us(event_id, text)
+    click.secho(f"How-to-find-us updated: {updated.event_url}", fg="green")
+
+
 @main.command("import-cookie")
 @click.option(
     "--from-browser",
@@ -223,6 +335,31 @@ def import_cookie_command(from_browser: bool, browser: str) -> None:
         minutes = int((expiry - datetime.now(tz=UTC)).total_seconds() // 60)
         click.echo(f"Token valid for another {minutes} minutes.")
 
+    click.echo("\nNext: meetup-event check-auth")
+
+
+@main.command("fix-firefox-profile")
+def fix_firefox_profile_command() -> None:
+    """Symlink a non-standard Firefox profile to where browser-cookie3 expects it.
+
+    Some Firefox builds keep their profile somewhere browser-cookie3 does not
+    know to look, e.g. ~/.config/mozilla/firefox instead of ~/.mozilla/firefox.
+    This finds such a profile and, with confirmation, creates the symlink that
+    makes --from-browser work.
+    """
+    target = find_relinkable_firefox_profile()
+    if target is None:
+        click.echo("Nothing to fix: either a standard Firefox profile path already works, ")
+        click.echo("or no profile was found in the known alternate locations either.")
+        return
+
+    click.echo(f"Found a Firefox profile at {target}.")
+    click.echo(f"The usual path {DEFAULT_FIREFOX_LINK} does not exist yet.")
+    if not click.confirm(f"Create {DEFAULT_FIREFOX_LINK} -> {target} now?"):
+        raise click.Abort()
+
+    link = relink_firefox_profile(target)
+    click.secho(f"Linked {link} -> {target}", fg="green")
     click.echo("\nNext: meetup-event check-auth")
 
 

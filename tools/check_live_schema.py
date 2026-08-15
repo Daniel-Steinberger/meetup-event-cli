@@ -21,13 +21,33 @@ ENDPOINT = "https://www.meetup.com/gql2"
 TIMEOUT = 30.0
 
 # Recorded in docs/browser-flow.md. Keep both in sync.
-EXPECTED_INPUT_FIELDS = {"eventId", "description", "applyToSeries"}
+EXPECTED_INPUT_FIELDS = {"eventId", "description", "applyToSeries", "venueId", "howToFindUs"}
 EXPECTED_QUERY_FIELDS = {"event"}
+EXPECTED_GROUP_FIELDS = {"venues"}
+EXPECTED_CONNECTION_FIELDS = {"edges", "totalCount"}
 
 INTROSPECTION = """
 query EditEventInputFields {
   editEventInput: __type(name: "EditEventInput") {
     inputFields { name }
+  }
+}
+"""
+
+# Meetup's "not asking in good faith" guard triggers on more than one __type
+# per document too, not just __Type.fields, hence three separate documents.
+GROUP_FIELDS = """
+query GroupFields {
+  group: __type(name: "Group") {
+    fields { name }
+  }
+}
+"""
+
+VENUE_CONNECTION_FIELDS = """
+query VenueConnectionFields {
+  venueConnection: __type(name: "GroupVenueConnection") {
+    fields { name }
   }
 }
 """
@@ -66,6 +86,8 @@ def fetch(query: str) -> dict:
 def main() -> int:
     try:
         data = fetch(INTROSPECTION)
+        group_data = fetch(GROUP_FIELDS)
+        venue_connection_data = fetch(VENUE_CONNECTION_FIELDS)
         query_data = fetch(QUERY_FIELDS)
         mutation_data = fetch(MUTATION_FIELDS)
     except (httpx.HTTPError, RuntimeError) as exc:
@@ -84,6 +106,22 @@ def main() -> int:
         present = {field["name"] for field in edit_input["inputFields"]}
         for missing in sorted(EXPECTED_INPUT_FIELDS - present):
             problems.append(f"EditEventInput.{missing} is gone")
+
+    group = group_data.get("group")
+    if group is None:
+        problems.append("type Group is gone")
+    else:
+        present = {field["name"] for field in group["fields"]}
+        for missing in sorted(EXPECTED_GROUP_FIELDS - present):
+            problems.append(f"Group.{missing} is gone")
+
+    venue_connection = venue_connection_data.get("venueConnection")
+    if venue_connection is None:
+        problems.append("type GroupVenueConnection is gone")
+    else:
+        present = {field["name"] for field in venue_connection["fields"]}
+        for missing in sorted(EXPECTED_CONNECTION_FIELDS - present):
+            problems.append(f"GroupVenueConnection.{missing} is gone")
 
     query_type = (query_data.get("__schema") or {}).get("queryType") or {}
     mutation_type = (mutation_data.get("__schema") or {}).get("mutationType") or {}

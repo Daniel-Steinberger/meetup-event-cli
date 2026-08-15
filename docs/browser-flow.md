@@ -44,7 +44,9 @@ status, which is what `api.py` already handles.
 | Field | Type | Relevance |
 | --- | --- | --- |
 | `eventId` | `ID!` | required |
-| `description` | `String` | the only field we write |
+| `description` | `String` | the description-writing commands |
+| `venueId` | `String` | `set-venue`, moves one occurrence to a saved venue |
+| `howToFindUs` | `String` | `set-how-to-find-us`, the venue-finding note |
 | `applyToSeries` | `Boolean` | see below |
 
 `applyToSeries` is the important discovery. `CLAUDE.md` argues that editing a
@@ -53,6 +55,35 @@ about default behaviour. The schema exposes it as an explicit flag, so we can
 state the intent rather than rely on a default: send `applyToSeries: false`.
 
 Query fields relevant to us: `event`, `events`, `eventSearch`.
+
+### Venues (found 2026-08-15)
+
+`venueId` only picks a venue the group has already used, it does not create
+one. The group's saved venues are reachable through `Group.venues`, a
+connection (`edges { node { ... } }`, not a plain list) exposing `Venue.id`,
+`name`, `address`, `city`. `Event.venue` mirrors the same `Venue` type for
+reading the current one.
+
+Confirmed with the organizer session, same as `editEvent` for descriptions:
+querying `groupByUrlname(urlname: "pycologne") { venues { edges { node { id
+name } } } }` lists PyCologne's seven saved venues, including "Cologne Game
+Lab" (id `25100276`) and the usual "DVS AG" (id `28063066`). `set-venue` was
+dry-run tested against the live 2026-09-09 event: the diff showed exactly the
+expected before/after venue, current venue unchanged since it was not sent
+with `--yes`.
+
+### `howToFindUs` is per event, not per venue (found 2026-08-15)
+
+`Event.howToFindUs` carries the venue-finding note ("Find the digital
+doorbell, ring at 'DVS AG'. ..."). It lives on the event, not on `Venue`, so
+`set-venue` never touches it: moving to Cologne Game Lab left the DVS AG
+doorbell instructions in place until `set-how-to-find-us` cleared them
+separately. Confirmed against the past 2026-06-10 event at Cologne Game Lab,
+which carries its own German note instead of the DVS AG one ("Dieser Termin
+abweichend 'nebenan' beim Cologne Game Lab!") -- the precedent `set-how-to-find-us`
+now follows for the same case. Both fields were then set live on the
+2026-09-09 event via the actual mutation (not just dry-run), verified by
+re-reading the event afterwards.
 
 ## Observed in the live frontend
 
@@ -139,6 +170,17 @@ rewrites the file. The browser keeps its own copy current for as long as the
 login lasts, so in practice this is invisible until the browser login itself
 expires. There is also a `__meetup_auth_refresh_token`, unused here: the
 endpoint that redeems it is not known.
+
+**Update 2026-08-15: the `exp` claim is not actually authoritative here.** A
+token whose `exp` had passed a full week earlier still authenticated `self`,
+`event` and, tellingly, `editEvent` (a real write on 315858097). So the "one
+hour" lifetime above describes the claim inside the JWT, not a lifetime this
+endpoint actually enforces; `is_usable()` in `session.py` was changed to
+match, checking only whether the auth cookie is present, not its claimed
+expiry, since the claim had been actively misleading rather than merely
+imprecise: it made `_pick_freshest` prefer a browser with no auth cookie at
+all over one that had a real, working login, purely because "no claim
+parseable" quietly counted as more trustworthy than "claim looks expired".
 
 ## Installing a session cookie
 

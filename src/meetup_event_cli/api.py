@@ -28,6 +28,8 @@ query Event($eventId: ID!) {
     dateTime
     status
     group { name urlname }
+    venue { id name address city }
+    howToFindUs
   }
 }
 """
@@ -40,11 +42,28 @@ mutation EditEvent($input: EditEventInput!) {
       title
       description
       eventUrl
+      venue { id name address city }
+      howToFindUs
     }
     errors {
       message
       code
       field
+    }
+  }
+}
+"""
+
+# Group.venues is a connection (see docs/browser-flow.md), hence edges/node
+# rather than a plain list.
+GROUP_VENUES_QUERY = """
+query GroupVenues($urlname: String!) {
+  groupByUrlname(urlname: $urlname) {
+    id
+    name
+    venues {
+      totalCount
+      edges { node { id name address city } }
     }
   }
 }
@@ -56,6 +75,27 @@ class ApiError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class Venue:
+    id: str
+    name: str
+    address: str | None = None
+    city: str | None = None
+
+    @classmethod
+    def from_payload(cls, data: dict[str, Any]) -> Venue:
+        return cls(
+            id=data["id"],
+            name=data.get("name", ""),
+            address=data.get("address"),
+            city=data.get("city"),
+        )
+
+    def __str__(self) -> str:
+        place = ", ".join(part for part in (self.address, self.city) if part)
+        return f"{self.name} ({place})" if place else self.name
+
+
+@dataclass(frozen=True)
 class Event:
     id: str
     title: str
@@ -64,10 +104,14 @@ class Event:
     date_time: str | None = None
     status: str | None = None
     group_name: str | None = None
+    group_urlname: str | None = None
+    venue: Venue | None = None
+    how_to_find_us: str | None = None
 
     @classmethod
     def from_payload(cls, data: dict[str, Any]) -> Event:
         group = data.get("group") or {}
+        venue = data.get("venue")
         return cls(
             id=data["id"],
             title=data.get("title", ""),
@@ -76,6 +120,9 @@ class Event:
             date_time=data.get("dateTime"),
             status=data.get("status"),
             group_name=group.get("name"),
+            group_urlname=group.get("urlname"),
+            venue=Venue.from_payload(venue) if venue else None,
+            how_to_find_us=data.get("howToFindUs"),
         )
 
 
@@ -148,19 +195,13 @@ class MeetupClient:
             raise ApiError(f"No event found with id {event_id}.")
         return Event.from_payload(event)
 
-    def set_description(self, event_id: str, description: str) -> Event:
+    def _edit_event(self, event_id: str, fields: dict[str, Any]) -> Event:
         # applyToSeries is sent explicitly rather than relying on the default:
         # editing one occurrence must never rewrite the series template, which
-        # is what keeps the generic text on all future meetings.
+        # is what keeps the generic text (or venue) on all future meetings.
         data = self._execute(
             EDIT_EVENT_MUTATION,
-            {
-                "input": {
-                    "eventId": event_id,
-                    "description": description,
-                    "applyToSeries": False,
-                }
-            },
+            {"input": {"eventId": event_id, "applyToSeries": False, **fields}},
         )
         result = data.get("editEvent") or {}
 
@@ -177,3 +218,33 @@ class MeetupClient:
         if event is None:
             raise ApiError(f"Unexpected response to editEvent: {data}")
         return Event.from_payload(event)
+
+    def set_description(self, event_id: str, description: str) -> Event:
+        return self._edit_event(event_id, {"description": description})
+
+    def set_venue(self, event_id: str, venue_id: str) -> Event:
+        """Move a single occurrence to an already-saved venue of the group.
+
+        Only an existing venue can be targeted this way: `venueId` picks one
+        the group has used before (see `list_venues`), it cannot create a new
+        one. That matches the PyCologne use case, an occasional exception
+        like Cologne Game Lab, not a one-off address nobody will reuse.
+        """
+        return self._edit_event(event_id, {"venueId": venue_id})
+
+    def set_how_to_find_us(self, event_id: str, text: str) -> Event:
+        """Set the venue-finding note, e.g. the DVS AG doorbell instructions.
+
+        This is per-event, not per-venue: moving away from the usual venue
+        (see `set_venue`) leaves a stale note behind unless this is updated
+        too, since Meetup does not clear or swap it automatically.
+        """
+        return self._edit_event(event_id, {"howToFindUs": text})
+
+    def list_venues(self, group_urlname: str) -> list[Venue]:
+        data = self._execute(GROUP_VENUES_QUERY, {"urlname": group_urlname})
+        group = data.get("groupByUrlname")
+        if group is None:
+            raise ApiError(f"No group found with urlname {group_urlname}.")
+        edges = (group.get("venues") or {}).get("edges") or []
+        return [Venue.from_payload(edge["node"]) for edge in edges]
