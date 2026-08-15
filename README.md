@@ -84,10 +84,15 @@ The event id is the number in the event URL
 uv run meetup-event get 315381993
 
 # set only the topic line, keeping the rest of the description
+# also adds/refreshes the "Website: ..." backlink to the matching pycologne.de
+# page, so both directions of the link stay in sync in one step
 uv run meetup-event set-topic 315381993 "Quines: programs that reproduce themselves"
 
 # see what would happen first
 uv run meetup-event set-topic 315381993 "..." --dry-run
+
+# add or refresh only the website backlink, without touching the topic
+uv run meetup-event set-website-link 315381993
 
 # replace the whole description
 uv run meetup-event set-description 315381993 --file description.md
@@ -109,6 +114,18 @@ to the start of a line, so "Topic this event" mid-sentence is not touched.
 
 Edits are sent with `applyToSeries: false`, which keeps the series template generic for
 all future meetings.
+
+### The website backlink
+
+pycologne-app already links forward from each event page to Meetup (its "[Meetup](...)"
+line). `website_link.py` closes the loop the other way with a "Website: ..." line in the
+Meetup description, pointing at the matching `pycologne.de/events/YYYY-MM-DD` page. The
+URL is derived from the event's own date, no separate input needed.
+
+`set-topic` maintains this automatically, so the two links stay in sync whenever a
+meeting is edited through this tool, not just when someone remembers to run a second
+command. Use `set-website-link` directly only when the topic itself does not need
+touching.
 
 ## Development
 
@@ -141,6 +158,12 @@ around HTTP and credential handling.
 
 ## Known limitations
 
+- **Past events cannot be edited.** Once an event's `Status` (shown by `get`) is `PAST`,
+  every writing command fails with `Could not edit event: event: The id provided does
+  not correspond to an event that can be edited`. Confirmed 2026-08-16 against four
+  occurred PyCologne events, an upcoming one on the same day worked fine. This is a
+  Meetup-side restriction, not an auth or tool problem, so retroactively backfilling the
+  website backlink (or the topic) on old events is not possible through this CLI.
 - The browser flow depends on an interface Meetup does not document and may change at
   any time. `make schemacheck` detects schema drift; authentication changes surface as a
   failing `check-auth`.

@@ -29,6 +29,7 @@ from .session import (
     write_cookie,
 )
 from .topic import get_topic, set_topic
+from .website_link import get_website_link, set_website_link
 
 
 def _client(force_refresh: bool = False) -> MeetupClient:
@@ -50,6 +51,18 @@ def _client(force_refresh: bool = False) -> MeetupClient:
 
     config = load_config()
     return MeetupClient.with_bearer_token(get_access_token(config, force_refresh=force_refresh))
+
+
+# Website base for the reciprocal link, see website_link.py.
+WEBSITE_EVENTS_URL = "https://www.pycologne.de/events"
+
+
+def _event_website_url(event: Event) -> str | None:
+    """The pycologne.de page matching this event's date, if the date is known."""
+    if not event.date_time:
+        return None
+    date = event.date_time[:10]  # "2026-09-09T19:00:00+02:00" -> "2026-09-09"
+    return f"{WEBSITE_EVENTS_URL}/{date}"
 
 
 def _browser_available() -> bool:
@@ -151,6 +164,8 @@ def _print_event(event: Event) -> None:
 
     topic = get_topic(event.description)
     click.echo(f"Topic:  {topic if topic else '(no topic line present)'}")
+    website = get_website_link(event.description)
+    click.echo(f"Website: {website if website else '(no website line present)'}")
     click.echo("\n--- description ---")
     click.echo(event.description)
 
@@ -186,11 +201,41 @@ def set_topic_command(event_id: str, topic: str, dry_run: bool, yes: bool) -> No
     """Set the topic line of an event, keeping the rest of the description.
 
     This is the PyCologne use case: the series carries a generic text in which
-    only the line "Topic this event: ..." changes per meeting.
+    only the line "Topic this event: ..." changes per meeting. Also ensures the
+    reciprocal "Website: ..." backlink to the matching pycologne.de page while
+    at it, so editing an event always keeps both links in sync, not just the
+    topic. The website's own [Meetup](...) link is a separate, manual edit in
+    pycologne-app, this only covers the Meetup -> website direction.
     """
     client = _client()
     event = client.get_event(event_id)
-    _apply(event_id, set_topic(event.description, topic), dry_run=dry_run, yes=yes)
+    description = set_topic(event.description, topic)
+    website_url = _event_website_url(event)
+    if website_url is not None:
+        description = set_website_link(description, website_url)
+    _apply(event_id, description, dry_run=dry_run, yes=yes)
+
+
+@main.command("set-website-link")
+@click.argument("event_id")
+@click.option("--url", help="Override the auto-computed pycologne.de URL.")
+@click.option("--dry-run", is_flag=True, help="Only show the diff, send nothing.")
+@click.option("--yes", "-y", is_flag=True, help="Send without asking for confirmation.")
+def set_website_link_command(event_id: str, url: str | None, dry_run: bool, yes: bool) -> None:
+    """Ensure the description links back to the matching pycologne.de page.
+
+    set-topic does this automatically already; use this on its own to add or
+    refresh just the backlink, e.g. for events whose topic was set before this
+    existed.
+    """
+    client = _client()
+    event = client.get_event(event_id)
+    website_url = url or _event_website_url(event)
+    if website_url is None:
+        raise click.UsageError(
+            "Could not determine the event date from the API response, pass --url explicitly."
+        )
+    _apply(event_id, set_website_link(event.description, website_url), dry_run=dry_run, yes=yes)
 
 
 @main.command("set-description")
