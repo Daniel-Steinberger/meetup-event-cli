@@ -29,7 +29,7 @@ from .session import (
     write_cookie,
 )
 from .topic import get_topic, set_topic
-from .website_link import get_website_link, set_website_link
+from .website_link import format_website_line, get_website_link, set_website_link
 
 
 def _client(force_refresh: bool = False) -> MeetupClient:
@@ -216,17 +216,50 @@ def set_topic_command(event_id: str, topic: str, dry_run: bool, yes: bool) -> No
     _apply(event_id, description, dry_run=dry_run, yes=yes)
 
 
+def _apply_comment(
+    event_id: str,
+    event_title: str,
+    event_url: str,
+    text: str,
+    *,
+    is_private: bool = False,
+    dry_run: bool,
+    yes: bool,
+) -> None:
+    """Shared path for posting a comment: show it, confirm, send.
+
+    Mirrors _apply_venue's shape (nothing to diff, just show what is new),
+    for the same reason: comments have no "before" to compare against.
+    """
+    click.echo(f"Event: {event_title} ({event_url})\n")
+    click.secho(f"+ {text}", fg="green")
+    click.echo()
+
+    if dry_run:
+        click.secho("Dry run, nothing was changed.", fg="yellow")
+        return
+
+    if not yes and not click.confirm("Post this comment on Meetup?", default=False):
+        click.echo("Aborted.")
+        raise SystemExit(1)
+
+    _client().add_comment(event_id, text, is_private=is_private)
+    click.secho(f"Comment posted: {event_url}", fg="green")
+
+
 @main.command("set-website-link")
 @click.argument("event_id")
 @click.option("--url", help="Override the auto-computed pycologne.de URL.")
-@click.option("--dry-run", is_flag=True, help="Only show the diff, send nothing.")
+@click.option("--dry-run", is_flag=True, help="Only show the change, send nothing.")
 @click.option("--yes", "-y", is_flag=True, help="Send without asking for confirmation.")
 def set_website_link_command(event_id: str, url: str | None, dry_run: bool, yes: bool) -> None:
     """Ensure the description links back to the matching pycologne.de page.
 
     set-topic does this automatically already; use this on its own to add or
     refresh just the backlink, e.g. for events whose topic was set before this
-    existed.
+    existed. Past events (status PAST) cannot have their description edited
+    at all, see README's "Known limitations", so the link is posted as a
+    comment there instead of failing outright.
     """
     client = _client()
     event = client.get_event(event_id)
@@ -235,7 +268,49 @@ def set_website_link_command(event_id: str, url: str | None, dry_run: bool, yes:
         raise click.UsageError(
             "Could not determine the event date from the API response, pass --url explicitly."
         )
+
+    if event.status == "PAST":
+        click.secho(
+            "Event has already happened, Meetup refuses to edit its description. "
+            "Posting the link as a comment instead.",
+            fg="yellow",
+        )
+        _apply_comment(
+            event_id,
+            event.title,
+            event.event_url,
+            format_website_line(website_url),
+            dry_run=dry_run,
+            yes=yes,
+        )
+        return
+
     _apply(event_id, set_website_link(event.description, website_url), dry_run=dry_run, yes=yes)
+
+
+@main.command("comment")
+@click.argument("event_id")
+@click.argument("text")
+@click.option(
+    "--private", "is_private", is_flag=True, help="Post as a private comment, organizers only."
+)
+@click.option("--dry-run", is_flag=True, help="Only show the comment, send nothing.")
+@click.option("--yes", "-y", is_flag=True, help="Send without asking for confirmation.")
+def comment_command(event_id: str, text: str, is_private: bool, dry_run: bool, yes: bool) -> None:
+    """Post a comment on an event, public by default.
+
+    The one write path that also works on past events, see set-website-link.
+    """
+    event = _client().get_event(event_id)
+    _apply_comment(
+        event_id,
+        event.title,
+        event.event_url,
+        text,
+        is_private=is_private,
+        dry_run=dry_run,
+        yes=yes,
+    )
 
 
 @main.command("set-description")

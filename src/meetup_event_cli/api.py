@@ -54,6 +54,18 @@ mutation EditEvent($input: EditEventInput!) {
 }
 """
 
+ADD_COMMENT_MUTATION = """
+mutation AddComment($input: AddCommentInput!) {
+  addComment(input: $input) {
+    errors {
+      message
+      code
+      field
+    }
+  }
+}
+"""
+
 # Group.venues is a connection (see docs/browser-flow.md), hence edges/node
 # rather than a plain list.
 GROUP_VENUES_QUERY = """
@@ -240,6 +252,26 @@ class MeetupClient:
         too, since Meetup does not clear or swap it automatically.
         """
         return self._edit_event(event_id, {"howToFindUs": text})
+
+    def add_comment(self, event_id: str, text: str, *, is_private: bool = False) -> None:
+        """Post a comment on an event.
+
+        The one write path left for events whose status is PAST: editEvent
+        (used by set_description/set_topic/etc.) refuses those outright, see
+        README's "Known limitations". Comments have no such restriction, which
+        is why the website backlink falls back to a comment there instead.
+        """
+        data = self._execute(
+            ADD_COMMENT_MUTATION,
+            {"input": {"eventId": event_id, "text": text, "isPrivate": is_private}},
+        )
+        result = data.get("addComment") or {}
+        if result.get("errors"):
+            messages = "; ".join(
+                f"{error.get('field') or 'general'}: {error.get('message', error)}"
+                for error in result["errors"]
+            )
+            raise ApiError(f"Could not add comment: {messages}")
 
     def list_venues(self, group_urlname: str) -> list[Venue]:
         data = self._execute(GROUP_VENUES_QUERY, {"urlname": group_urlname})

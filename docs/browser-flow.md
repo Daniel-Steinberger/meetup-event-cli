@@ -85,6 +85,27 @@ now follows for the same case. Both fields were then set live on the
 2026-09-09 event via the actual mutation (not just dry-run), verified by
 re-reading the event afterwards.
 
+### `editEvent` refuses past events, `addComment` does not (found 2026-08-16)
+
+Editing four already-occurred PyCologne events (description, via `set-topic`
+and `set-website-link`) failed identically: `editEvent` returned an error
+inside its own `errors` field, not a GraphQL-level error, `"The id provided
+does not correspond to an event that can be edited"`. `get` showed `Status:
+PAST` on all four, and the one event tried on the same day that was still
+upcoming (`2026-09-09`) edited fine, so the status is the deciding factor,
+not the event's age otherwise or a permissions gap.
+
+Introspecting `mutationType.fields` (unauthenticated, same as the
+`EditEventInput` lookup already in `check_live_schema.py`) turned up
+`addComment`, among a cluster of comment/reply/photo-comment mutations.
+`AddCommentInput` takes `eventId: ID!`, `text: String!`, `isPrivate: Boolean`.
+The payload only carries `errors`, no echoed comment, so success means an
+empty `errors` list, checked in `add_comment` the same way `_edit_event`
+already checks `editEvent`'s own errors field. Posting a comment on one of
+the four PAST events succeeded and the tool now falls back to it whenever
+`set-website-link` meets a PAST event, confirmed by reading the event's
+page afterwards and seeing the comment.
+
 ## Observed in the live frontend
 
 Verified 2026-08-12 through the Chrome extension, on

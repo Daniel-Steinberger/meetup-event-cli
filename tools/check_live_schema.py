@@ -22,6 +22,7 @@ TIMEOUT = 30.0
 
 # Recorded in docs/browser-flow.md. Keep both in sync.
 EXPECTED_INPUT_FIELDS = {"eventId", "description", "applyToSeries", "venueId", "howToFindUs"}
+EXPECTED_ADD_COMMENT_INPUT_FIELDS = {"eventId", "text", "isPrivate"}
 EXPECTED_QUERY_FIELDS = {"event"}
 EXPECTED_GROUP_FIELDS = {"venues"}
 EXPECTED_CONNECTION_FIELDS = {"edges", "totalCount"}
@@ -29,6 +30,14 @@ EXPECTED_CONNECTION_FIELDS = {"edges", "totalCount"}
 INTROSPECTION = """
 query EditEventInputFields {
   editEventInput: __type(name: "EditEventInput") {
+    inputFields { name }
+  }
+}
+"""
+
+ADD_COMMENT_INTROSPECTION = """
+query AddCommentInputFields {
+  addCommentInput: __type(name: "AddCommentInput") {
     inputFields { name }
   }
 }
@@ -86,6 +95,7 @@ def fetch(query: str) -> dict:
 def main() -> int:
     try:
         data = fetch(INTROSPECTION)
+        add_comment_data = fetch(ADD_COMMENT_INTROSPECTION)
         group_data = fetch(GROUP_FIELDS)
         venue_connection_data = fetch(VENUE_CONNECTION_FIELDS)
         query_data = fetch(QUERY_FIELDS)
@@ -106,6 +116,14 @@ def main() -> int:
         present = {field["name"] for field in edit_input["inputFields"]}
         for missing in sorted(EXPECTED_INPUT_FIELDS - present):
             problems.append(f"EditEventInput.{missing} is gone")
+
+    add_comment_input = add_comment_data.get("addCommentInput")
+    if add_comment_input is None:
+        problems.append("type AddCommentInput is gone")
+    else:
+        present = {field["name"] for field in add_comment_input["inputFields"]}
+        for missing in sorted(EXPECTED_ADD_COMMENT_INPUT_FIELDS - present):
+            problems.append(f"AddCommentInput.{missing} is gone")
 
     group = group_data.get("group")
     if group is None:
@@ -132,6 +150,8 @@ def main() -> int:
         problems.append(f"Query.{missing} is gone")
     if "editEvent" not in mutations:
         problems.append("Mutation.editEvent is gone")
+    if "addComment" not in mutations:
+        problems.append("Mutation.addComment is gone")
 
     if problems:
         print(
