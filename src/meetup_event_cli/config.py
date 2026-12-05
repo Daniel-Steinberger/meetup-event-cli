@@ -14,9 +14,11 @@ JWT_AUDIENCE = "api.meetup.com"
 # The documented endpoint, reachable with an OAuth bearer token.
 GRAPHQL_URL = "https://api.meetup.com/gql-ext"
 
-# What the web frontend itself posts to, reachable with a session cookie.
-# Verified against the live site, see docs/browser-flow.md.
-BROWSER_GRAPHQL_URL = "https://www.meetup.com/gql2"
+# Where requests with a session cookie go. Until late 2026 this was /gql2, the
+# endpoint the web frontend itself posts to. Since then that answers every
+# request with HTTP 403, logged in or not, while the documented endpoint
+# accepts the same session cookie. See docs/browser-flow.md.
+BROWSER_GRAPHQL_URL = GRAPHQL_URL
 
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", "~/.cache")).expanduser() / "meetup-event-cli"
 TOKEN_CACHE_PATH = CACHE_DIR / "access-token.json"

@@ -106,6 +106,24 @@ the four PAST events succeeded and the tool now falls back to it whenever
 `set-website-link` meets a PAST event, confirmed by reading the event's
 page afterwards and seeing the comment.
 
+## Update 2026-12-05: `/gql2` closed, `gql-ext` takes the cookie
+
+Since some time between late November and 05.12.2026, `https://www.meetup.com/gql2`
+answers every POST with HTTP 403 and an empty HTML body, with or without a
+session cookie, with or without a browser User-Agent, Origin, Referer or CSRF
+header. It is not the token: a freshly logged-in session gave the same 403.
+
+`https://api.meetup.com/gql-ext`, the documented endpoint, accepts the very
+same session cookie and returns the logged-in member for `self`. The cookie
+client now posts there (`BROWSER_GRAPHQL_URL = GRAPHQL_URL` in `config.py`).
+Read and write paths both use the same schema, so nothing else had to change.
+
+Separately: the `__meetup_auth_access_token` cookie is only renewed on a fresh
+login. Opening meetup.com in an already logged-in browser keeps the old,
+expired token, because the site itself also holds the session in
+`MEETUP_SESSION`. If `check-auth` reports a negative remaining lifetime, log
+out and back in, then run `import-cookie --from-browser` again.
+
 ## Observed in the live frontend
 
 Verified 2026-08-12 through the Chrome extension, on
